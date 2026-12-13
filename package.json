@@ -1,0 +1,17 @@
+{
+  "name": "pi-but-it-compacts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Adaptive compaction, a minimal prompt, and a usage meter for Pi",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": ["./adaptive-compact.ts"]
+  }
+}
