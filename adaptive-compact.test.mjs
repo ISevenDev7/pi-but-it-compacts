@@ -37,10 +37,11 @@ function setup(flags = {}) {
     registerTool: (definition) => { tool = definition; },
     registerFlag: (name, options) => flagDefaults.set(name, options.default),
     getFlag: (name) => flags[name] ?? flagDefaults.get(name),
+    getActiveTools: () => ['bash', 'read'],
   });
 
   async function emit(name, event = {}) {
-    await events.get(name)(event, ctx);
+    return events.get(name)(event, ctx);
   }
   return {
     ctx,
@@ -189,4 +190,135 @@ test('the usage meter records model and compaction usage and resets on session s
   assert.match(s.meters.at(-1), /context pending · 2,200 tokens/);
   await s.emit('session_start');
   assert.match(s.meters.at(-1), /context pending · 0 tokens/);
+});
+
+async function freehand(selectedTools = ['read', 'bash', 'context_compaction'], options = {}) {
+  const s = setup({ freehand: true });
+  const config = { selectedTools, sections: {}, contextFiles: [{ content: 'repo rules' }], ...options };
+  await s.emit('session_start');
+  await s.emit('before_agent_start', { systemPromptOptions: config });
+  return { ...s, config };
+}
+
+const usage = { input: 300, output: 100, cacheRead: 700, cacheWrite: 0, totalTokens: 1100, cost: { total: 0.002 } };
+const content = text => [{ type: 'text', text }];
+function entry(id, message) {
+  return { sourceEntry: { type: 'message', id, message }, messages: [message] };
+}
+function commandEvent(command, previous = []) {
+  const message = { role: 'assistant', usage, content: [{ type: 'toolCall', name: 'bash', id: 'call', arguments: { command } }] };
+  const result = { role: 'toolResult', toolName: 'bash', toolCallId: 'call', content: content('(no output)'), isError: false };
+  return {
+    outcome: 'completed', message, messageEntryId: 'current', toolResults: [result], toolResultEntryIds: ['receipt'],
+    entries: [{ type: 'custom', customType: 'another-extension', data: {} }],
+    context: { contextEntries: [...previous, entry('current', message), entry('receipt', result)] },
+  };
+}
+const output = entry('log', { role: 'toolResult', toolName: 'bash', content: content('original log') });
+const reply = entry('reply', { role: 'assistant', content: content('earlier reply') });
+
+test('Freehand narrows enabled tools and respects prompts, project rules and no-tools sessions', async () => {
+  const s = await freehand();
+  assert.deepEqual(s.config.selectedTools, ['bash']);
+  assert.match(s.config.customPrompt, /Bash/);
+  assert.deepEqual(s.config.contextFiles, [{ content: 'repo rules' }]);
+  const custom = await freehand(['edit', 'powershell'], { customPrompt: 'mine' });
+  assert.deepEqual(custom.config.selectedTools, ['powershell']);
+  assert.equal(custom.config.customPrompt, 'mine');
+  assert.match(custom.config.sections.pi_context, /PowerShell/);
+  const forced = await freehand(['bash'], { forceSystemPrompt: 'exact' });
+  assert.deepEqual(forced.config.sections, {});
+  assert.equal(forced.config.customPrompt, undefined);
+  const disabled = await freehand([]);
+  assert.deepEqual(disabled.config.selectedTools, []);
+  assert.match(disabled.notifications[0][0], /requires an active/);
+  assert.equal(await disabled.emit('context', { messages: [] }), undefined);
+});
+
+test('Freehand leaves manual compaction, overflow and a full window to Pi', async () => {
+  const s = await freehand();
+  await s.start(80_000);
+  await s.finish(96_000);
+  assert.equal(s.attempts.length, 0);
+  const before = reason => s.emit('session_before_compact', { reason });
+  assert.deepEqual(await before('threshold'), { cancel: true });
+  assert.equal(await before('manual'), undefined);
+  assert.equal(await before('overflow'), undefined);
+  s.setTokens(100_000);
+  assert.equal(await before('threshold'), undefined);
+  s.setTokens(null);
+  assert.equal(await before('threshold'), undefined);
+  assert.equal(await setup().emit('session_before_compact', { reason: 'threshold' }), undefined);
+});
+
+test('a fresh model-facing meter includes totals and IDs without changing saved messages', async () => {
+  const s = await freehand();
+  s.setTokens(50_000);
+  const messages = [{ role: 'user', content: 'hello' }];
+  const meter = async () => (await s.emit('context', { messages })).messages.at(-1).content;
+  assert.match(await meter(), /turn 1 .*50\.0%/);
+  await s.emit('turn_end', commandEvent('echo hello'));
+  assert.match(await meter(), /turn 2 .*1,100 tokens · 70% cached input · ~\$0\.0020 .*outputs receipt/);
+  assert.equal(messages.length, 1);
+  assert.equal(await setup({ 'usage-meter': true }).emit('context', { messages }), undefined);
+});
+
+test('context changes preserve prior drafts and tool pairings and restore the original', async () => {
+  const s = await freehand();
+  const event = commandEvent('# pi-context {"log":null,"reply":"brief"}', [output, reply]);
+  const { entries } = await s.emit('turn_end', event);
+  assert.deepEqual(entries[0], event.entries[0]);
+  assert.deepEqual(entries.slice(1).map(e => e.targetId), ['log', 'reply', 'receipt']);
+  assert.deepEqual(entries[1].replacement.content, content('[pi-context] (hidden)'));
+  assert.deepEqual(entries[2].replacement.content, content('[pi-context] brief'));
+  const edited = structuredClone(output);
+  edited.messages = [{ ...edited.sourceEntry.message, ...entries[1].replacement }];
+  const restored = await s.emit('turn_end', commandEvent('# pi-context {"log":true}', [edited]));
+  assert.deepEqual(restored.entries[1].replacement.content, content('original log'));
+  assert.deepEqual(output.messages[0].content, content('original log'));
+});
+
+test('user text, tool calls, protected outputs and stale IDs reject the whole edit batch', async () => {
+  const s = await freehand();
+  const examples = [
+    entry('protected', { role: 'user', content: 'requirements' }),
+    entry('protected', { role: 'assistant', content: [{ type: 'toolCall' }] }),
+    entry('protected', { role: 'assistant', content: [{ type: 'thinking' }] }),
+    entry('protected', { role: 'toolResult', toolName: 'read', content: content('file') }),
+    { ...entry('protected', output.sourceEntry.message), messages: [] },
+    { ...entry('protected', output.sourceEntry.message), messages: [{ ...output.sourceEntry.message, content: content('redacted') }] },
+  ];
+  for (const previous of [[], ...examples.map(e => [e])]) {
+    const event = commandEvent('# pi-context {"log":null,"protected":null}', [output, ...previous]);
+    const { entries } = await s.emit('turn_end', event);
+    assert.deepEqual(entries.slice(1).map(e => e.targetId), ['receipt']);
+    assert.match(entries.at(-1).replacement.content[0].text, /Nothing changed/);
+  }
+});
+
+test('failed, aborted, multiline and malformed commands cannot change earlier messages', async () => {
+  const s = await freehand();
+  const event = commandEvent('# pi-context {"log":null}', [output]);
+  for (const outcome of ['error', 'aborted']) assert.equal(await s.emit('turn_end', { ...event, outcome }), undefined);
+  event.toolResults[0].isError = true;
+  assert.equal(await s.emit('turn_end', event), undefined);
+  const input = { command: '# pi-context list\necho other' };
+  assert.equal((await s.emit('tool_call', { toolName: 'bash', input })).block, true);
+  for (const bad of ['[1]', '{', '{"log":false}', '{"log":true}', '{"log":"' + 'x'.repeat(8200) + '"}']) {
+    const result = await s.emit('turn_end', commandEvent('# pi-context ' + bad, [output]));
+    assert.deepEqual(result.entries.slice(1).map(e => e.targetId), ['receipt']);
+  }
+  assert.equal(await s.emit('turn_end', commandEvent('echo "# pi-context list"')), undefined);
+});
+
+test('only marked, successful small image outputs become image blocks', async () => {
+  const s = await freehand();
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aZkAAAAASUVORK5CYII=';
+  const event = { toolName: 'bash', input: { command: '# pi-image\nbase64 icon.png' }, content: content(data) };
+  assert.deepEqual((await s.emit('tool_result', event)).content, [{ type: 'image', mimeType: 'image/png', data }]);
+  assert.equal(await s.emit('tool_result', { ...event, isError: true }), undefined);
+  assert.equal(await s.emit('tool_result', { ...event, input: { command: 'base64 icon.png' } }), undefined);
+  for (const bad of ['iVBORw0KGgo=', 'junk', data.repeat(600)]) {
+    assert.equal((await s.emit('tool_result', { ...event, content: content(bad) })).isError, true);
+  }
 });

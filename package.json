@@ -1,12 +1,21 @@
 {
   "name": "pi-but-it-compacts",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Adaptive compaction, a minimal prompt, and a usage meter for Pi",
+  "description": "Adaptive compaction or a shell-only mode with model-managed context for Pi",
   "keywords": ["pi-package"],
   "type": "module",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test adaptive-compact.test.mjs",
+    "test:pi": "node --test pi.integration.mjs",
+    "typecheck": "tsc --noEmit --skipLibCheck --strict --target ES2023 --module nodenext --types node adaptive-compact.ts"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@types/node": "24.19.5",
+    "typebox": "1.3.27",
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": ">=22.19.0"
