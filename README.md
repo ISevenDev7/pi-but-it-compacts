@@ -1,5 +1,8 @@
 # Pi, but it compacts
 
+[![Tests](https://github.com/ISevenDev7/pi-but-it-compacts/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ISevenDev7/pi-but-it-compacts/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 An extension for the [Pi coding agent](https://pi.dev/) with two ways to manage context. The default mode asks Pi to summarize earlier when the window fills quickly. The optional `--freehand` mode lets the model shorten selected outputs during a run.
 
 ## Try it
@@ -83,12 +86,14 @@ To confirm the tool is available, ask Pi to report its context usage with `conte
 Run `npm test` with Node.js 22.19 or newer for the isolated policy tests. For type checks and real Pi sessions with scripted model responses, run
 
 ```sh
-npm install --ignore-scripts
+npm ci --ignore-scripts
 npm run typecheck
 npm run test:pi
 ```
 
 The integration suite runs local shell commands in a temporary directory. Windows runs both PowerShell and Git Bash. Other platforms run Bash. No API key or paid model request is needed.
+
+GitHub Actions runs the type check and both test suites on Windows, Linux, and macOS.
 
 ## Comparison
 
